@@ -32,7 +32,12 @@ pub fn watch_repository(
     let mut debouncer = new_debouncer(
         Duration::from_millis(400),
         move |result: DebounceEventResult| {
-            let Ok(events) = result else { return };
+            // An error usually means the OS dropped events (too many changes at
+            // once, e.g. a big checkout); refresh rather than miss them.
+            let Ok(events) = result else {
+                let _ = app.emit(EVENT, &name);
+                return;
+            };
             if matters(&root, events.iter().map(|e| e.path.as_path())) {
                 let _ = app.emit(EVENT, &name);
             }

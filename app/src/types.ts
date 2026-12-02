@@ -130,6 +130,8 @@ export interface FileDiff {
   isDeleted: boolean;
   binary: boolean;
   hunks: Hunk[];
+  /** Sent back with line staging, so lines picked in an outdated diff are refused. */
+  fingerprint: string;
 }
 
 export interface LineRef {

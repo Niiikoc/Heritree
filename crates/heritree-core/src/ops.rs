@@ -40,6 +40,11 @@ pub struct SavedFile {
     pub path: String,
     /// Blob with the file's bytes, `None` if the file did not exist.
     pub blob: Option<String>,
+    /// What the file held right after the operation: its blob id, or `""`
+    /// when it did not exist. Undo refuses to overwrite later edits. `None`
+    /// means not recorded.
+    #[serde(default)]
+    pub after: Option<String>,
 }
 
 /// How to take an operation back. The UI keeps a stack of these per repository.
@@ -49,16 +54,28 @@ pub enum UndoAction {
     /// Point HEAD (and the current branch) back at `to`; `None` means the
     /// branch had no commits yet. `restore` is a stash of local changes to
     /// re-apply afterwards.
+    ///
+    /// `from` and `branch` are where the operation left HEAD. Undo refuses
+    /// when HEAD has moved since (a commit or checkout made elsewhere), since
+    /// resetting then would drop newer commits or move the wrong branch.
     MoveHead {
         to: Option<String>,
         mode: ResetMode,
         restore: Option<String>,
+        #[serde(default)]
+        from: Option<String>,
+        #[serde(default)]
+        branch: Option<String>,
     },
     Checkout {
         target: String,
     },
+    /// `id` is where the branch pointed when it was created; undo refuses to
+    /// delete it once it has moved, so commits made on it are not lost.
     DeleteBranch {
         name: String,
+        #[serde(default)]
+        id: Option<String>,
     },
     RestoreBranch {
         name: String,
@@ -78,7 +95,11 @@ pub enum UndoAction {
     RestoreFiles {
         files: Vec<SavedFile>,
     },
-    PopStash,
+    /// `id` is the stash that was created; undo refuses to pop another one.
+    PopStash {
+        #[serde(default)]
+        id: Option<String>,
+    },
     RestoreStash {
         id: String,
         message: String,
@@ -128,7 +149,7 @@ impl Repository {
         if untracked {
             let content = std::fs::read(self.workdir()?.join(path))
                 .map_err(|e| Error::Git(format!("could not read {path}: {e}")))?;
-            return Ok(diff::untracked(path, &content));
+            return Ok(diff::with_fingerprint(diff::untracked(path, &content)));
         }
         let mut args = vec![
             "-c",
@@ -149,10 +170,11 @@ impl Repository {
         }
         args.push(path);
         let output = self.git(&args)?;
-        Ok(diff::parse(&output)?
+        let found = diff::parse(&output)?
             .into_iter()
             .find(|f| f.path == path)
-            .unwrap_or_else(|| empty_diff(path)))
+            .unwrap_or_else(|| empty_diff(path));
+        Ok(diff::with_fingerprint(found))
     }
 
     pub fn stage(&self, paths: &[String]) -> Result<()> {
@@ -197,14 +219,35 @@ impl Repository {
         }
         Ok(Undo::new(
             describe_files("Discard changes in", paths),
-            UndoAction::RestoreFiles { files: saved },
+            UndoAction::RestoreFiles {
+                files: self.record_after(saved)?,
+            },
         ))
     }
 
     /// Stages only the picked lines of a file's unstaged diff.
-    pub fn stage_lines(&self, path: &str, picked: &[LineRef], untracked: bool) -> Result<()> {
+    ///
+    /// `expected` is the [`FileDiff::fingerprint`] of the diff the lines were
+    /// picked in. When the file has changed since, the picked positions would
+    /// point at other lines, so nothing is staged.
+    pub fn stage_lines(
+        &self,
+        path: &str,
+        picked: &[LineRef],
+        untracked: bool,
+        expected: Option<&str>,
+    ) -> Result<()> {
         if untracked {
+            let bytes = std::fs::read(self.workdir()?.join(path))
+                .map_err(|e| Error::Git(format!("could not read {path}: {e}")))?;
+            if std::str::from_utf8(&bytes).is_err() {
+                return Err(Error::Git(format!(
+                    "{path} is not UTF-8 text, so Heritree cannot stage part of it without \
+                     changing its bytes. Stage the whole file instead."
+                )));
+            }
             let diff = self.file_diff(path, None, false, true)?;
+            check_fingerprint(&diff, expected)?;
             let content = diff::picked_content(&diff, picked);
             let blob =
                 self.exec_with_input(&["hash-object", "-w", "--stdin", "--path", path], &content)?;
@@ -219,12 +262,19 @@ impl Repository {
                 .map(drop);
         }
         let diff = self.file_diff(path, None, false, false)?;
+        check_fingerprint(&diff, expected)?;
         self.apply(&diff, picked, PatchMode::Forward, &["--cached"])
     }
 
     /// Takes the picked lines of a file's staged diff back out of the index.
-    pub fn unstage_lines(&self, path: &str, picked: &[LineRef]) -> Result<()> {
+    pub fn unstage_lines(
+        &self,
+        path: &str,
+        picked: &[LineRef],
+        expected: Option<&str>,
+    ) -> Result<()> {
         let diff = self.file_diff(path, None, true, false)?;
+        check_fingerprint(&diff, expected)?;
         self.apply(
             &diff,
             picked,
@@ -234,14 +284,59 @@ impl Repository {
     }
 
     /// Throws away the picked lines of a file's unstaged diff.
-    pub fn discard_lines(&self, path: &str, picked: &[LineRef]) -> Result<Undo> {
-        let saved = self.save_files(&[path.to_owned()])?;
+    pub fn discard_lines(
+        &self,
+        path: &str,
+        picked: &[LineRef],
+        expected: Option<&str>,
+    ) -> Result<Undo> {
         let diff = self.file_diff(path, None, false, false)?;
+        check_fingerprint(&diff, expected)?;
+        let saved = self.save_files(&[path.to_owned()])?;
         self.apply(&diff, picked, PatchMode::Reverse, &["--reverse"])?;
         Ok(Undo::new(
             format!("Discard lines in {path}"),
-            UndoAction::RestoreFiles { files: saved },
+            UndoAction::RestoreFiles {
+                files: self.record_after(saved)?,
+            },
         ))
+    }
+
+    /// Fills in what each saved file holds now, right after the operation.
+    fn record_after(&self, mut saved: Vec<SavedFile>) -> Result<Vec<SavedFile>> {
+        let paths: Vec<String> = saved.iter().map(|f| f.path.clone()).collect();
+        for (file, state) in saved.iter_mut().zip(self.file_states(&paths)?) {
+            file.after = Some(state);
+        }
+        Ok(saved)
+    }
+
+    /// Blob id of each working-tree file as it is now, `""` for a missing one.
+    /// Nothing is written to the object database.
+    fn file_states(&self, paths: &[String]) -> Result<Vec<String>> {
+        let workdir = self.workdir()?;
+        let existing: Vec<&str> = paths
+            .iter()
+            .filter(|p| workdir.join(p).is_file())
+            .map(String::as_str)
+            .collect();
+        let mut ids = Vec::new();
+        if !existing.is_empty() {
+            let mut args = vec!["hash-object", "--no-filters", "--"];
+            args.extend(existing.iter().copied());
+            ids = self.git(&args)?.lines().map(str::to_owned).collect();
+        }
+        let mut ids = ids.into_iter();
+        Ok(paths
+            .iter()
+            .map(|p| {
+                if existing.contains(&p.as_str()) {
+                    ids.next().unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            })
+            .collect())
     }
 
     fn apply(
@@ -287,6 +382,7 @@ impl Repository {
                     .contains(&path.as_str())
                     .then(|| blobs.next())
                     .flatten(),
+                after: None,
             })
             .collect())
     }
@@ -306,7 +402,9 @@ impl Repository {
     pub fn commit(&self, message: &str, amend: bool) -> Result<Undo> {
         let before = self.head_id();
         // `-m` rather than stdin, so the Git log panel shows the message.
-        let mut args = vec!["commit", "-q", "--cleanup=strip", "-m", message];
+        // `whitespace`, not `strip`: a message may start with `#123` or hold
+        // Markdown headings. The UI already drops the template's comment lines.
+        let mut args = vec!["commit", "-q", "--cleanup=whitespace", "-m", message];
         if amend {
             args.push("--amend");
         }
@@ -317,14 +415,7 @@ impl Repository {
         } else {
             format!("Commit \"{summary}\"")
         };
-        Ok(Undo::new(
-            label,
-            UndoAction::MoveHead {
-                to: before,
-                mode: ResetMode::Soft,
-                restore: None,
-            },
-        ))
+        Ok(self.move_head_undo(label, before, ResetMode::Soft, None))
     }
 
     /// The message template from `commit.template`, if the user set one.
@@ -383,14 +474,7 @@ impl Repository {
             }
         }
         self.exec(&["reset", "-q", mode.flag(), id])?;
-        Ok(Undo::new(
-            format!("Reset to {}", short(id)),
-            UndoAction::MoveHead {
-                to: before,
-                mode,
-                restore,
-            },
-        ))
+        Ok(self.move_head_undo(format!("Reset to {}", short(id)), before, mode, restore))
     }
 
     // ---- Branches ----------------------------------------------------------
@@ -415,6 +499,7 @@ impl Repository {
         }
         let delete = UndoAction::DeleteBranch {
             name: name.to_owned(),
+            id: self.branch_id(name),
         };
         let action = match (checkout, previous) {
             (true, Some(previous)) => UndoAction::Sequence {
@@ -449,7 +534,10 @@ impl Repository {
     /// Switches to a local branch.
     pub fn checkout_branch(&self, name: &str) -> Result<Undo> {
         let previous = self.head_target();
-        self.exec(&["checkout", "-q", name])?;
+        // The trailing `--` makes git read `name` as a branch or commit only.
+        // Without it, a name that is no branch but matches a path
+        // (`docs`) would throw away local changes to that path.
+        self.exec(&["checkout", "-q", name, "--"])?;
         Ok(self.checkout_undo(format!("Check out {name}"), previous, None))
     }
 
@@ -493,7 +581,8 @@ impl Repository {
             steps.push(UndoAction::Checkout { target });
         }
         if let Some(name) = created {
-            steps.push(UndoAction::DeleteBranch { name });
+            let id = self.branch_id(&name);
+            steps.push(UndoAction::DeleteBranch { name, id });
         }
         Undo::new(label, UndoAction::Sequence { steps })
     }
@@ -649,7 +738,10 @@ impl Repository {
             .is_ok();
         let mut args = vec!["push"];
         if force {
-            args.push("--force-with-lease");
+            // A plain lease checks against the remote-tracking branch, which a
+            // fetch has already moved to whatever someone else pushed. Also
+            // requiring that our branch includes it keeps their commits safe.
+            args.extend(["--force-with-lease", "--force-if-includes"]);
         }
         let remote;
         if !has_upstream {
@@ -701,10 +793,16 @@ impl Repository {
             args.extend(["-m", message]);
         }
         self.exec(&args)?;
-        if self.stashes()?.len() == count {
+        let stashes = self.stashes()?;
+        if stashes.len() == count {
             return Err(Error::Git("there are no local changes to stash".into()));
         }
-        Ok(Undo::new("Stash changes", UndoAction::PopStash))
+        Ok(Undo::new(
+            "Stash changes",
+            UndoAction::PopStash {
+                id: stashes.first().map(|s| s.id.clone()),
+            },
+        ))
     }
 
     pub fn stash_apply(&self, index: usize, pop: bool) -> Result<()> {
@@ -733,7 +831,14 @@ impl Repository {
 
     pub fn undo(&self, action: &UndoAction) -> Result<()> {
         match action {
-            UndoAction::MoveHead { to, mode, restore } => {
+            UndoAction::MoveHead {
+                to,
+                mode,
+                restore,
+                from,
+                branch,
+            } => {
+                self.check_head(from.as_deref(), branch.as_deref())?;
                 match to {
                     Some(id) => self.exec(&["reset", "-q", mode.flag(), id])?,
                     // Back to a branch with no commits: drop the branch ref, keep the index.
@@ -744,9 +849,12 @@ impl Repository {
                 }
             }
             UndoAction::Checkout { target } => {
-                self.exec(&["checkout", "-q", target])?;
+                // `--`: if `target` no longer names a branch or commit, fail
+                // instead of treating it as a path and discarding changes.
+                self.exec(&["checkout", "-q", target, "--"])?;
             }
-            UndoAction::DeleteBranch { name } => {
+            UndoAction::DeleteBranch { name, id } => {
+                self.check_branch_unmoved(name, id.as_deref())?;
                 self.exec(&["branch", "-D", name])?;
             }
             UndoAction::RestoreBranch { name, id } => {
@@ -763,6 +871,20 @@ impl Repository {
             }
             UndoAction::RestoreFiles { files } => {
                 let workdir = self.workdir()?;
+                // Refuse before touching anything if a file was edited since.
+                let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+                let now = self.file_states(&paths)?;
+                if let Some(file) = files
+                    .iter()
+                    .zip(&now)
+                    .find_map(|(f, now)| f.after.as_ref().filter(|a| *a != now).map(|_| f))
+                {
+                    return Err(Error::Git(format!(
+                        "{} changed since, and undoing would overwrite those edits. \
+                         Nothing was changed.",
+                        file.path
+                    )));
+                }
                 for file in files {
                     let target = workdir.join(&file.path);
                     match &file.blob {
@@ -780,13 +902,27 @@ impl Repository {
                     }
                 }
             }
-            UndoAction::PopStash => {
+            UndoAction::PopStash { id } => {
+                let latest = self.stashes()?.into_iter().next().map(|s| s.id);
+                if id.is_some() && latest != *id {
+                    return Err(Error::Git(
+                        "The latest stash is not the one this created (another stash was made \
+                         since). Nothing was changed."
+                            .into(),
+                    ));
+                }
                 self.exec(&["stash", "pop"])?;
             }
             UndoAction::RestoreStash { id, message } => {
                 self.exec(&["stash", "store", "-m", message, id])?;
             }
             UndoAction::Sequence { steps } => {
+                // Check every guard first, so a refusal never leaves half an undo.
+                for step in steps {
+                    if let UndoAction::DeleteBranch { name, id } = step {
+                        self.check_branch_unmoved(name, id.as_deref())?;
+                    }
+                }
                 for step in steps {
                     self.undo(step)?;
                 }
@@ -816,14 +952,70 @@ impl Repository {
     }
 
     fn head_move(&self, label: String, before: Option<String>) -> Undo {
+        self.move_head_undo(label, before, ResetMode::Keep, None)
+    }
+
+    /// An undo that moves HEAD back to `before`, guarded by where HEAD is now.
+    fn move_head_undo(
+        &self,
+        label: String,
+        before: Option<String>,
+        mode: ResetMode,
+        restore: Option<String>,
+    ) -> Undo {
         Undo::new(
             label,
             UndoAction::MoveHead {
                 to: before,
-                mode: ResetMode::Keep,
-                restore: None,
+                mode,
+                restore,
+                from: self.head_id(),
+                branch: self.current_branch(),
             },
         )
+    }
+
+    /// Errors unless HEAD is still where an operation left it.
+    fn check_head(&self, from: Option<&str>, branch: Option<&str>) -> Result<()> {
+        let now_branch = self.current_branch();
+        if branch.is_some() && now_branch.as_deref() != branch {
+            let branch = branch.unwrap_or_default();
+            let now = now_branch.unwrap_or_else(|| "a detached HEAD".into());
+            return Err(Error::Git(format!(
+                "You are on {now} now, not {branch}. Check out {branch} again to undo this; \
+                 nothing was changed."
+            )));
+        }
+        if from.is_some() && self.head_id().as_deref() != from {
+            return Err(Error::Git(format!(
+                "{} has new commits since then (made outside this undo step), and undoing now \
+                 would drop them. Nothing was changed.",
+                branch.unwrap_or("HEAD")
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_branch_unmoved(&self, name: &str, id: Option<&str>) -> Result<()> {
+        if id.is_some() && self.branch_id(name).as_deref() != id {
+            return Err(Error::Git(format!(
+                "{name} has new commits since it was created, and deleting it would lose them. \
+                 Nothing was changed."
+            )));
+        }
+        Ok(())
+    }
+
+    /// The commit a local branch points at.
+    fn branch_id(&self, name: &str) -> Option<String> {
+        self.git(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{name}"),
+        ])
+        .ok()
+        .map(|id| id.trim().to_owned())
     }
 
     fn is_merge(&self, id: &str) -> bool {
@@ -842,6 +1034,18 @@ pub fn clone_repository(url: &str, parent: &Path, name: &str) -> Result<PathBuf>
 /// Creates an empty repository in `dir`.
 pub fn init_repository(dir: &Path) -> Result<()> {
     git_cli::exec(dir, &["init"], None).map(drop)
+}
+
+/// Errors when the diff no longer matches the one the user picked lines in.
+fn check_fingerprint(diff: &FileDiff, expected: Option<&str>) -> Result<()> {
+    match expected {
+        Some(expected) if expected != diff.fingerprint => Err(Error::Git(format!(
+            "{} changed since its diff was shown, so the picked lines may now be other lines. \
+             Nothing was changed; look at the new diff and pick again.",
+            diff.path
+        ))),
+        _ => Ok(()),
+    }
 }
 
 fn empty_diff(path: &str) -> FileDiff {

@@ -46,8 +46,13 @@ export function isTyping(target: EventTarget | null): boolean {
   return !!el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
 }
 
-/** Runs a repository action: shows progress, reports errors, records undo and refreshes. */
-export type Run = (label: string, action: () => Promise<import("./types").Undo | void>) => Promise<boolean>;
+/** Runs a repository action: shows progress, reports errors, records undo and refreshes.
+ *  Resolves to `true` on success, `false` on failure, and `null` when skipped
+ *  because another action is still running. */
+export type Run = (
+  label: string,
+  action: () => Promise<import("./types").Undo | void>,
+) => Promise<boolean | null>;
 
 /** Opens the confirmation / input dialog; resolves to `null` when cancelled. */
 export type Ask = (options: AskOptions) => Promise<Answers | null>;

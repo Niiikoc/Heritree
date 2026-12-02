@@ -44,8 +44,52 @@ pub struct BranchLineage {
 
 const ROOTS: &[&str] = &["main", "master", "trunk"];
 
+/// Each local branch's parent and how it was found.
+type Parents = HashMap<String, (String, LineageSource)>;
+
 impl Repository {
     pub fn lineage(&self) -> Result<Vec<BranchLineage>> {
+        let graph = Graph::new(self)?;
+        let (branches, parents) = self.parents(&graph)?;
+
+        let mut result = Vec::new();
+        for name in &branches {
+            let mut entry = BranchLineage {
+                name: name.clone(),
+                parent: None,
+                source: None,
+                fork_point: None,
+                fork_time: None,
+                ahead: 0,
+                behind: 0,
+            };
+            if let Some((parent, source)) = parents.get(name) {
+                entry.parent = Some(parent.clone());
+                entry.source = Some(*source);
+                if let (Some(p), Some(b)) = (graph.id(parent), graph.id(name)) {
+                    if let Some((id, time)) = graph.merge_base(p, b) {
+                        entry.fork_point = Some(id);
+                        entry.fork_time = Some(time);
+                    }
+                    entry.ahead = graph.count(b, p);
+                    entry.behind = graph.count(p, b);
+                }
+            }
+            result.push(entry);
+        }
+        Ok(result)
+    }
+
+    /// The branch `name` was created from, if Heritree can tell. Cheaper than
+    /// [`lineage`](Self::lineage): no ahead/behind counts.
+    pub(crate) fn lineage_parent(&self, name: &str) -> Option<String> {
+        let graph = Graph::new(self).ok()?;
+        let (_, mut parents) = self.parents(&graph).ok()?;
+        parents.remove(name).map(|(parent, _)| parent)
+    }
+
+    /// Local branch names, and the parent of each branch that has one.
+    fn parents(&self, graph: &Graph) -> Result<(Vec<String>, Parents)> {
         let branches: Vec<String> = self
             .refs()?
             .into_iter()
@@ -55,7 +99,7 @@ impl Repository {
         let local: HashSet<&str> = branches.iter().map(String::as_str).collect();
         let config = self.branch_config();
 
-        let mut parents: HashMap<&str, (String, LineageSource)> = HashMap::new();
+        let mut parents = Parents::new();
         for name in &branches {
             let found = config
                 .get(&(name.clone(), CONFIG_KEY.to_owned()))
@@ -73,43 +117,14 @@ impl Repository {
                         .then(|| (upstream.to_owned(), LineageSource::Upstream))
                 })
                 .or_else(|| {
-                    self.by_convention(name, &branches)
-                        .map(|p| (p, LineageSource::Convention))
+                    by_convention(graph, name, &branches).map(|p| (p, LineageSource::Convention))
                 });
             if let Some(found) = found {
-                parents.insert(name, found);
+                parents.insert(name.clone(), found);
             }
         }
         break_cycles(&mut parents);
-
-        let mut result = Vec::new();
-        for name in &branches {
-            let mut entry = BranchLineage {
-                name: name.clone(),
-                parent: None,
-                source: None,
-                fork_point: None,
-                fork_time: None,
-                ahead: 0,
-                behind: 0,
-            };
-            if let Some((parent, source)) = parents.get(name.as_str()) {
-                entry.parent = Some(parent.clone());
-                entry.source = Some(*source);
-                if let Some((id, time)) = self.merge_base(parent, name) {
-                    entry.fork_point = Some(id);
-                    entry.fork_time = Some(time);
-                }
-                let range = format!("{parent}...{name}");
-                if let Ok(counts) = self.git(&["rev-list", "--left-right", "--count", &range]) {
-                    let mut n = counts.split_whitespace().map(|c| c.parse().unwrap_or(0));
-                    entry.behind = n.next().unwrap_or(0);
-                    entry.ahead = n.next().unwrap_or(0);
-                }
-            }
-            result.push(entry);
-        }
-        Ok(result)
+        Ok((branches, parents))
     }
 
     /// `branch.<name>.<key>` values, keyed by (name, key).
@@ -138,54 +153,98 @@ impl Repository {
             .strip_prefix("branch: Created from ")
             .map(|from| from.trim().to_owned())
     }
+}
 
-    /// Picks the conventional parent with the most recent common commit.
-    fn by_convention(&self, name: &str, branches: &[String]) -> Option<String> {
-        if ROOTS.contains(&name) {
-            return None;
-        }
-        let named = |names: &[&str]| -> Vec<String> {
-            names
-                .iter()
-                .filter(|n| branches.iter().any(|b| b == *n))
-                .map(|n| (*n).to_owned())
-                .collect()
-        };
-        let releases: Vec<String> = branches
+/// Picks the conventional parent with the most recent common commit.
+fn by_convention(graph: &Graph, name: &str, branches: &[String]) -> Option<String> {
+    if ROOTS.contains(&name) {
+        return None;
+    }
+    let named = |names: &[&str]| -> Vec<String> {
+        names
             .iter()
-            .filter(|b| b.starts_with("release/") || b.starts_with("releases/"))
-            .cloned()
-            .collect();
-        let candidates: Vec<String> = if name.starts_with("hotfix/") {
-            releases.into_iter().chain(named(ROOTS)).collect()
-        } else if name.starts_with("release/") || name.starts_with("releases/") {
-            named(&["develop", "main", "master", "trunk"])
-        } else if matches!(name, "develop" | "dev" | "development") {
-            named(ROOTS)
-        } else {
-            named(&["develop", "dev", "main", "master", "trunk"])
-        };
-        candidates
+            .filter(|n| branches.iter().any(|b| b == *n))
+            .map(|n| (*n).to_owned())
+            .collect()
+    };
+    let releases: Vec<String> = branches
+        .iter()
+        .filter(|b| b.starts_with("release/") || b.starts_with("releases/"))
+        .cloned()
+        .collect();
+    let candidates: Vec<String> = if name.starts_with("hotfix/") {
+        releases.into_iter().chain(named(ROOTS)).collect()
+    } else if name.starts_with("release/") || name.starts_with("releases/") {
+        named(&["develop", "main", "master", "trunk"])
+    } else if matches!(name, "develop" | "dev" | "development") {
+        named(ROOTS)
+    } else {
+        named(&["develop", "dev", "main", "master", "trunk"])
+    };
+    let tip = graph.id(name)?;
+    candidates
+        .into_iter()
+        .filter(|c| c != name)
+        .filter_map(|c| {
+            let time = graph.merge_base(graph.id(&c)?, tip)?.1;
+            Some((c, time))
+        })
+        // Latest fork wins; on a tie, the earlier (more specific) candidate.
+        .fold(None, |best: Option<(String, i64)>, (c, time)| match best {
+            Some((_, t)) if t >= time => best,
+            _ => Some((c, time)),
+        })
+        .map(|(c, _)| c)
+}
+
+/// Commit-graph questions answered inside the process. Lineage asks several
+/// per branch; running `git` for each took tens of seconds once a repository
+/// had a hundred or more branches.
+struct Graph {
+    repo: gix::Repository,
+    /// Branch names (local `main`, remote `origin/main`) to the commit they point at.
+    ids: HashMap<String, gix::ObjectId>,
+}
+
+impl Graph {
+    fn new(r: &Repository) -> Result<Self> {
+        let mut repo = r.inner.clone();
+        repo.object_cache_size_if_unset(16 * 1024 * 1024);
+        let ids = r
+            .refs()?
             .into_iter()
-            .filter(|c| c != name)
-            .filter_map(|c| self.merge_base(&c, name).map(|(_, time)| (c, time)))
-            // Latest fork wins; on a tie, the earlier (more specific) candidate.
-            .fold(None, |best: Option<(String, i64)>, (c, time)| match best {
-                Some((_, t)) if t >= time => best,
-                _ => Some((c, time)),
+            .filter(|r| r.kind != RefKind::Tag)
+            .filter_map(|r| {
+                let id = gix::ObjectId::from_hex(r.target.as_bytes()).ok()?;
+                Some((r.short_name, id))
             })
-            .map(|(c, _)| c)
+            .collect();
+        Ok(Self { repo, ids })
     }
 
-    fn merge_base(&self, a: &str, b: &str) -> Option<(String, i64)> {
-        let id = self.git(&["merge-base", a, b]).ok()?.trim().to_owned();
-        let time = self
-            .git(&["show", "-s", "--format=%ct", &id])
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
-        Some((id, time))
+    fn id(&self, name: &str) -> Option<gix::ObjectId> {
+        self.ids
+            .get(name)
+            .copied()
+            .or_else(|| self.repo.rev_parse_single(name).ok().map(|id| id.detach()))
+    }
+
+    /// Where `a` and `b` diverged, and that commit's time.
+    fn merge_base(&self, a: gix::ObjectId, b: gix::ObjectId) -> Option<(String, i64)> {
+        let base = self.repo.merge_base(a, b).ok()??;
+        let time = self.repo.find_commit(base).ok()?.time().ok()?.seconds;
+        Some((base.to_string(), time))
+    }
+
+    /// Commits reachable from `tip` but not from `hide`, like
+    /// `git rev-list --count hide..tip`.
+    fn count(&self, tip: gix::ObjectId, hide: gix::ObjectId) -> u32 {
+        self.repo
+            .rev_walk([tip])
+            .with_hidden([hide])
+            .all()
+            .map(|walk| walk.filter(Result::is_ok).count() as u32)
+            .unwrap_or(0)
     }
 }
 
@@ -204,16 +263,16 @@ fn resolve(from: &str, name: &str, local: &HashSet<&str>) -> Option<String> {
 }
 
 /// Drops the parent link that closes a loop (`a → b → a`), keeping the rest.
-fn break_cycles(parents: &mut HashMap<&str, (String, LineageSource)>) {
-    let names: Vec<&str> = parents.keys().copied().collect();
+fn break_cycles(parents: &mut Parents) {
+    let names: Vec<String> = parents.keys().cloned().collect();
     for start in names {
         let mut seen = HashSet::new();
-        let mut current = start.to_owned();
+        let mut current = start.clone();
         while let Some((parent, _)) = parents.get(current.as_str()) {
             if !seen.insert(current.clone()) {
                 break;
             }
-            if parent == start {
+            if *parent == start {
                 parents.remove(current.as_str());
                 break;
             }
@@ -247,10 +306,10 @@ mod tests {
 
     #[test]
     fn breaks_loops() {
-        let mut parents = HashMap::new();
-        parents.insert("a", ("b".to_owned(), LineageSource::Convention));
-        parents.insert("b", ("a".to_owned(), LineageSource::Convention));
-        parents.insert("c", ("a".to_owned(), LineageSource::Reflog));
+        let mut parents = Parents::new();
+        parents.insert("a".into(), ("b".to_owned(), LineageSource::Convention));
+        parents.insert("b".into(), ("a".to_owned(), LineageSource::Convention));
+        parents.insert("c".into(), ("a".to_owned(), LineageSource::Reflog));
         break_cycles(&mut parents);
         assert_eq!(parents.len(), 2);
         assert!(parents.contains_key("c"));

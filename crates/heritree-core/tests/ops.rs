@@ -67,7 +67,7 @@ fn stages_single_lines() {
         .map(|(line, _)| LineRef { hunk: 0, line })
         .collect();
     assert_eq!(picked.len(), 2);
-    repo.stage_lines("file.txt", &picked, false).unwrap();
+    repo.stage_lines("file.txt", &picked, false, None).unwrap();
 
     let staged = git(dir.path(), &["show", ":file.txt"]);
     assert_eq!(staged, "one\nTWO\nthree\nfour\nfive");
@@ -81,7 +81,7 @@ fn stages_single_lines() {
     let all: Vec<LineRef> = (0..staged_diff.hunks[0].lines.len())
         .map(|line| LineRef { hunk: 0, line })
         .collect();
-    repo.unstage_lines("file.txt", &all).unwrap();
+    repo.unstage_lines("file.txt", &all, None).unwrap();
     assert_eq!(
         git(dir.path(), &["show", ":file.txt"]),
         "one\ntwo\nthree\nfour\nfive"
@@ -92,9 +92,208 @@ fn stages_single_lines() {
 fn stages_part_of_an_untracked_file() {
     let (dir, repo) = repo();
     fs::write(dir.path().join("new.txt"), "keep\nskip\n").unwrap();
-    repo.stage_lines("new.txt", &[LineRef { hunk: 0, line: 0 }], true)
+    repo.stage_lines("new.txt", &[LineRef { hunk: 0, line: 0 }], true, None)
         .unwrap();
     assert_eq!(git(dir.path(), &["show", ":new.txt"]), "keep");
+}
+
+#[test]
+fn refuses_to_stage_part_of_a_non_utf8_file() {
+    let (dir, repo) = repo();
+    // "Καλημέρα" in Windows-1253, as legacy Greek files often are.
+    fs::write(
+        dir.path().join("greek.txt"),
+        b"\xca\xe1\xeb\xe7\xec\xdd\xf1\xe1\nok\n",
+    )
+    .unwrap();
+    let err = repo
+        .stage_lines("greek.txt", &[LineRef { hunk: 0, line: 0 }], true, None)
+        .unwrap_err();
+    assert!(err.to_string().contains("not UTF-8"), "{err}");
+    assert_eq!(status_of(&repo, "greek.txt").0, None);
+}
+
+#[test]
+fn partly_unstages_a_new_file() {
+    let (dir, repo) = repo();
+    fs::write(dir.path().join("new.txt"), "l1\nl2\nl3\n").unwrap();
+    repo.stage(&["new.txt".to_owned()]).unwrap();
+    // Take only "l2" back out of the index.
+    repo.unstage_lines("new.txt", &[LineRef { hunk: 0, line: 1 }], None)
+        .unwrap();
+    assert_eq!(git(dir.path(), &["show", ":new.txt"]), "l1\nl3");
+}
+
+#[test]
+fn picked_lines_from_an_older_diff_are_refused() {
+    let (dir, repo) = repo();
+    let file = dir.path().join("file.txt");
+    fs::write(&file, "one\nTWO\nthree\nfour\nfive\n").unwrap();
+    let shown = repo.file_diff("file.txt", None, false, false).unwrap();
+    // The editor saves again before the user clicks "Stage".
+    fs::write(&file, "one\nTWO\nthree\nFOUR\nfive\n").unwrap();
+    let picked = [LineRef { hunk: 0, line: 1 }];
+
+    let err = repo
+        .stage_lines("file.txt", &picked, false, Some(&shown.fingerprint))
+        .unwrap_err();
+    assert!(err.to_string().contains("changed since"), "{err}");
+    assert_eq!(git(dir.path(), &["diff", "--cached", "--name-only"]), "");
+
+    let fresh = repo.file_diff("file.txt", None, false, false).unwrap();
+    assert_ne!(fresh.fingerprint, shown.fingerprint);
+    repo.stage_lines("file.txt", &picked, false, Some(&fresh.fingerprint))
+        .unwrap();
+}
+
+#[test]
+fn commit_messages_keep_hash_lines() {
+    let (dir, repo) = repo();
+    fs::write(dir.path().join("b.txt"), "b").unwrap();
+    repo.stage(&["b.txt".to_owned()]).unwrap();
+    repo.commit("#123 Fix login\n\n# Steps\n- one", false)
+        .unwrap();
+    assert_eq!(
+        git(dir.path(), &["log", "-1", "--format=%B"]),
+        "#123 Fix login\n\n# Steps\n- one"
+    );
+}
+
+#[test]
+fn undo_refuses_when_head_moved_since() {
+    let (dir, repo) = repo();
+    let path = dir.path();
+    fs::write(path.join("b.txt"), "b").unwrap();
+    repo.stage(&["b.txt".to_owned()]).unwrap();
+    let undo = repo.commit("Add b", false).unwrap();
+    // A commit made in a terminal after the one being undone.
+    fs::write(path.join("c.txt"), "c").unwrap();
+    git(path, &["add", "."]);
+    git(path, &["commit", "-qm", "Add c"]);
+
+    assert!(repo.undo(&undo.action).is_err());
+    assert_eq!(git(path, &["log", "-1", "--format=%s"]), "Add c");
+}
+
+#[test]
+fn undo_refuses_on_another_branch() {
+    let (dir, repo) = repo();
+    let path = dir.path();
+    fs::write(path.join("b.txt"), "b").unwrap();
+    repo.stage(&["b.txt".to_owned()]).unwrap();
+    let undo = repo.commit("Add b", false).unwrap();
+    git(path, &["checkout", "-q", "-b", "other"]);
+    let other = git(path, &["rev-parse", "other"]);
+
+    assert!(repo.undo(&undo.action).is_err());
+    assert_eq!(git(path, &["rev-parse", "other"]), other);
+}
+
+#[test]
+fn undoing_a_checkout_never_treats_the_branch_as_a_path() {
+    let (dir, repo) = repo();
+    let path = dir.path();
+    fs::create_dir(path.join("docs")).unwrap();
+    fs::write(path.join("docs/guide.md"), "orig\n").unwrap();
+    git(path, &["add", "."]);
+    git(path, &["commit", "-qm", "docs"]);
+    git(path, &["branch", "docs"]);
+    repo.checkout_branch("docs").unwrap();
+    // Undo of this checkout goes back to `docs`…
+    let undo = repo.checkout_branch("main").unwrap();
+    // …but that branch is deleted elsewhere, and docs/ has unsaved work.
+    git(path, &["branch", "-D", "docs"]);
+    fs::write(path.join("docs/guide.md"), "unsaved work\n").unwrap();
+
+    assert!(repo.undo(&undo.action).is_err());
+    assert_eq!(
+        fs::read_to_string(path.join("docs/guide.md")).unwrap(),
+        "unsaved work\n"
+    );
+}
+
+#[test]
+fn undoing_a_branch_creation_keeps_new_commits() {
+    let (dir, repo) = repo();
+    let path = dir.path();
+    let undo = repo.create_branch("feature/x", None, true).unwrap();
+    fs::write(path.join("x.txt"), "x").unwrap();
+    git(path, &["add", "."]);
+    git(path, &["commit", "-qm", "work on x"]);
+
+    assert!(repo.undo(&undo.action).is_err());
+    assert_eq!(
+        git(path, &["log", "-1", "--format=%s", "feature/x"]),
+        "work on x"
+    );
+    // Refused as a whole: still on the branch, not checked out back to main.
+    assert_eq!(git(path, &["branch", "--show-current"]), "feature/x");
+}
+
+#[test]
+fn undoing_a_discard_keeps_later_edits() {
+    let (dir, repo) = repo();
+    let file = dir.path().join("file.txt");
+    fs::write(&file, "changed\n").unwrap();
+    let undo = repo.discard(&["file.txt".to_owned()]).unwrap();
+    fs::write(&file, "edited after the discard\n").unwrap();
+
+    assert!(repo.undo(&undo.action).is_err());
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "edited after the discard\n"
+    );
+}
+
+#[test]
+fn lineage_counts_match_git() {
+    let (dir, repo) = repo();
+    let path = dir.path();
+    let commit = |name: &str| {
+        fs::write(path.join(format!("{name}.txt")), name).unwrap();
+        git(path, &["add", "."]);
+        git(path, &["commit", "-qm", name]);
+    };
+    repo.create_branch("develop", None, true).unwrap();
+    commit("d1");
+    repo.create_branch("feature/a", None, true).unwrap();
+    commit("a1");
+    commit("a2");
+    git(path, &["checkout", "-q", "develop"]);
+    commit("d2");
+    git(path, &["merge", "-q", "--no-edit", "feature/a"]);
+    commit("d3");
+    git(path, &["checkout", "-q", "feature/a"]);
+    commit("a3");
+
+    for b in repo.lineage().unwrap() {
+        let Some(parent) = &b.parent else { continue };
+        let counts = git(
+            path,
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                &format!("{parent}...{}", b.name),
+            ],
+        );
+        assert_eq!(counts, format!("{}\t{}", b.behind, b.ahead), "{}", b.name);
+        let base = git(path, &["merge-base", parent, &b.name]);
+        assert_eq!(b.fork_point.as_deref(), Some(base.as_str()), "{}", b.name);
+    }
+}
+
+#[test]
+fn undoing_a_stash_pops_only_that_stash() {
+    let (dir, repo) = repo();
+    let path = dir.path();
+    fs::write(path.join("file.txt"), "mine\n").unwrap();
+    let undo = repo.stash_push(Some("mine"), false).unwrap();
+    fs::write(path.join("file.txt"), "other\n").unwrap();
+    git(path, &["stash", "push", "-q", "-m", "other"]);
+
+    assert!(repo.undo(&undo.action).is_err());
+    assert_eq!(repo.stashes().unwrap().len(), 2);
 }
 
 #[test]

@@ -1,6 +1,8 @@
 //! Unified diffs: parsing `git diff` output into hunks and lines, and building
 //! the partial patches behind "stage these lines" and "discard this hunk".
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
@@ -16,9 +18,29 @@ pub struct FileDiff {
     /// Git found binary content; there are no hunks to show.
     pub binary: bool,
     pub hunks: Vec<Hunk>,
+    /// Identifies this exact diff. Line staging sends it back, so lines picked
+    /// in an older diff are never applied to a file that has changed since.
+    pub fingerprint: String,
     /// The raw `diff --git` … `+++` lines, reused when building patches.
     #[serde(skip)]
     pub(crate) header: Vec<String>,
+}
+
+/// Fills in `diff.fingerprint` from its path and every hunk line.
+pub fn with_fingerprint(mut diff: FileDiff) -> FileDiff {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    // `DefaultHasher::new()` uses fixed keys, so the value is stable for a
+    // given build, which is all a round trip through the UI needs.
+    let mut hasher = DefaultHasher::new();
+    diff.path.hash(&mut hasher);
+    for hunk in &diff.hunks {
+        hunk.header.hash(&mut hasher);
+        for line in &hunk.lines {
+            (line.kind as u8, &line.text, line.no_newline).hash(&mut hasher);
+        }
+    }
+    diff.fingerprint = format!("{:016x}", hasher.finish());
+    diff
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -65,6 +87,8 @@ pub struct LineRef {
 pub fn parse(output: &str) -> Result<Vec<FileDiff>> {
     let mut files: Vec<FileDiff> = Vec::new();
     let mut in_header = false;
+    // Old and new lines seen so far in the current hunk.
+    let (mut old_seen, mut new_seen) = (0u32, 0u32);
 
     for line in output.split('\n') {
         if let Some(rest) = line.strip_prefix("diff --git ") {
@@ -76,6 +100,7 @@ pub fn parse(output: &str) -> Result<Vec<FileDiff>> {
                 is_deleted: false,
                 binary: false,
                 hunks: Vec::new(),
+                fingerprint: String::new(),
                 header: vec![line.to_owned()],
             });
             in_header = true;
@@ -88,6 +113,7 @@ pub fn parse(output: &str) -> Result<Vec<FileDiff>> {
         if line.starts_with("@@") {
             in_header = false;
             file.hunks.push(parse_hunk_header(line)?);
+            (old_seen, new_seen) = (0, 0);
             continue;
         }
         if in_header {
@@ -132,11 +158,6 @@ pub fn parse(output: &str) -> Result<Vec<FileDiff>> {
             // The empty string after the final newline.
             _ => continue,
         };
-        let (old_seen, new_seen) = hunk.lines.iter().fold((0, 0), |(o, n), l| match l.kind {
-            LineKind::Context => (o + 1, n + 1),
-            LineKind::Removed => (o + 1, n),
-            LineKind::Added => (o, n + 1),
-        });
         if old_seen >= hunk.old_lines && new_seen >= hunk.new_lines {
             continue; // stray text after the hunk
         }
@@ -147,6 +168,11 @@ pub fn parse(output: &str) -> Result<Vec<FileDiff>> {
             text: text.to_owned(),
             no_newline: false,
         });
+        match kind {
+            LineKind::Context => (old_seen, new_seen) = (old_seen + 1, new_seen + 1),
+            LineKind::Removed => old_seen += 1,
+            LineKind::Added => new_seen += 1,
+        }
     }
     Ok(files)
 }
@@ -192,6 +218,7 @@ pub fn untracked(path: &str, content: &[u8]) -> FileDiff {
         is_deleted: false,
         binary,
         hunks,
+        fingerprint: String::new(),
         header: Vec::new(),
     }
 }
@@ -209,6 +236,7 @@ pub enum PatchMode {
 /// Builds a patch containing only the picked `+`/`-` lines of `file`.
 /// Returns `None` when the selection holds no changed lines.
 pub fn partial_patch(file: &FileDiff, picked: &[LineRef], mode: PatchMode) -> Option<String> {
+    let picked: HashSet<LineRef> = picked.iter().copied().collect();
     let is_picked = |hunk: usize, line: usize| picked.contains(&LineRef { hunk, line });
     let mut body = String::new();
     let mut delta: i64 = 0;
@@ -258,9 +286,15 @@ pub fn partial_patch(file: &FileDiff, picked: &[LineRef], mode: PatchMode) -> Op
         }
         any = true;
         let new_start = (i64::from(hunk.old_start) + delta).max(0);
+        // Line 0 only exists for an empty side. A new file's `-0,0` hunk gains
+        // old lines when unpicked additions turn into context.
+        let start = |start: i64, count: u32| if start == 0 && count > 0 { 1 } else { start };
         body.push_str(&format!(
             "@@ -{},{} +{},{} @@\n",
-            hunk.old_start, old_count, new_start, new_count
+            start(i64::from(hunk.old_start), old_count),
+            old_count,
+            start(new_start, new_count),
+            new_count
         ));
         body.push_str(&lines);
         delta += i64::from(new_count) - i64::from(old_count);
@@ -281,6 +315,18 @@ pub fn partial_patch(file: &FileDiff, picked: &[LineRef], mode: PatchMode) -> Op
                 continue;
             }
         }
+        // Likewise a partly unstaged new file stays in the index: the patch
+        // edits it instead of creating it, or git refuses with "new file
+        // depends on old contents".
+        if file.is_new && !all_changes_picked {
+            if line.starts_with("new file mode") {
+                continue;
+            }
+            if line == "--- /dev/null" {
+                patch.push_str(&format!("--- a/{}\n", file.path));
+                continue;
+            }
+        }
         patch.push_str(line);
         patch.push('\n');
     }
@@ -291,6 +337,7 @@ pub fn partial_patch(file: &FileDiff, picked: &[LineRef], mode: PatchMode) -> Op
 /// The text a new file gets when only the `picked` lines of `file` (an
 /// untracked file's diff) are staged.
 pub fn picked_content(file: &FileDiff, picked: &[LineRef]) -> Vec<u8> {
+    let picked: HashSet<LineRef> = picked.iter().copied().collect();
     let mut out = String::new();
     for (h, hunk) in file.hunks.iter().enumerate() {
         for (l, line) in hunk.lines.iter().enumerate() {
