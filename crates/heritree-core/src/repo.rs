@@ -221,9 +221,39 @@ impl Repository {
 /// Paths go to the UI as strings with the platform's own separators.
 fn display_path(path: &Path) -> String {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
-    let text = path.display().to_string();
-    // canonicalize() on Windows returns verbatim paths (`\\?\C:\...`).
-    text.strip_prefix(r"\\?\")
-        .map(str::to_owned)
-        .unwrap_or(text)
+    simplify_verbatim(&path.display().to_string())
+}
+
+/// canonicalize() on Windows returns verbatim paths: `\\?\C:\repo`, or
+/// `\\?\UNC\server\share\repo` for network shares, mapped drives and WSL
+/// (`\\wsl$\...`). Turns them back into the usual form. Only dropping the
+/// `\\?\` prefix would leave `UNC\server\...`, which is no path at all.
+fn simplify_verbatim(text: &str) -> String {
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    match text.strip_prefix(r"\\?\") {
+        // Only drive paths (`C:\…`); other verbatim forms keep their prefix.
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_owned(),
+        _ => text.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::simplify_verbatim;
+
+    #[test]
+    fn verbatim_paths_become_ordinary_ones() {
+        assert_eq!(simplify_verbatim(r"\\?\C:\src\app"), r"C:\src\app");
+        assert_eq!(
+            simplify_verbatim(r"\\?\UNC\nas\share\app"),
+            r"\\nas\share\app"
+        );
+        assert_eq!(
+            simplify_verbatim(r"\\?\UNC\wsl$\Ubuntu\home\me\app"),
+            r"\\wsl$\Ubuntu\home\me\app"
+        );
+        assert_eq!(simplify_verbatim("/home/me/app"), "/home/me/app");
+    }
 }

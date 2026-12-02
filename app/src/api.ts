@@ -61,10 +61,13 @@ export function repoApi(repo: string) {
     stage: (paths: string[]) => call<void>("stage", { paths }),
     unstage: (paths: string[]) => call<void>("unstage", { paths }),
     discard: (paths: string[]) => call<Undo>("discard", { paths }),
-    stageLines: (path: string, picked: LineRef[], untracked: boolean) =>
-      call<void>("stage_lines", { path, picked, untracked }),
-    unstageLines: (path: string, picked: LineRef[]) => call<void>("unstage_lines", { path, picked }),
-    discardLines: (path: string, picked: LineRef[]) => call<Undo>("discard_lines", { path, picked }),
+    /** `fingerprint` is the shown diff's: lines picked in an outdated diff are refused. */
+    stageLines: (path: string, picked: LineRef[], untracked: boolean, fingerprint: string) =>
+      call<void>("stage_lines", { path, picked, untracked, fingerprint }),
+    unstageLines: (path: string, picked: LineRef[], fingerprint: string) =>
+      call<void>("unstage_lines", { path, picked, fingerprint }),
+    discardLines: (path: string, picked: LineRef[], fingerprint: string) =>
+      call<Undo>("discard_lines", { path, picked, fingerprint }),
     resolveConflict: (path: string, side: "ours" | "theirs") => call<void>("resolve_conflict", { path, side }),
     commit: (message: string, amend: boolean) => call<Undo>("commit", { message, amend }),
 

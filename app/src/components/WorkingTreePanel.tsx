@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { openFile } from "../open";
 import type { RepoApi } from "../api";
 import type { FileStatus, RepoInfo, RepoState } from "../types";
 import type { Ask, OpenMenu, Run } from "../ui";
@@ -109,7 +110,7 @@ export function WorkingTreePanel({ api, info, files, authors, diffTarget, onOpen
         : { label: "Stage", onSelect: () => run("Staging", () => api.stage([f.path])) },
       ...(isStaged ? [] : [{ label: "Discard changes…", danger: true, onSelect: () => discard([f.path]) }]),
       "separator",
-      { label: "Open", onSelect: abs ? () => openPath(abs).catch(() => {}) : undefined },
+      { label: "Open", onSelect: abs ? () => openFile(abs, ask) : undefined },
       { label: "Show in folder", onSelect: abs ? () => revealItemInDir(abs).catch(() => {}) : undefined },
       { label: "Copy path", onSelect: () => navigator.clipboard.writeText(f.path) },
     ]);
@@ -121,7 +122,8 @@ export function WorkingTreePanel({ api, info, files, authors, diffTarget, onOpen
       { label: "Use theirs (incoming)", onSelect: () => run("Resolving", () => api.resolveConflict(f.path, "theirs")) },
       { label: "Mark as resolved", onSelect: () => run("Resolving", () => api.stage([f.path])) },
       "separator",
-      { label: "Open in editor", onSelect: info.workdir ? () => openPath(`${info.workdir}/${f.path}`).catch(() => {}) : undefined },
+      // The default app, not necessarily an editor; hence not "Open in editor".
+      { label: "Open", onSelect: info.workdir ? () => openFile(`${info.workdir}/${f.path}`, ask) : undefined },
     ]);
 
   return (

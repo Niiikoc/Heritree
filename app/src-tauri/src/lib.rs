@@ -184,24 +184,46 @@ async fn discard(repo: String, paths: Vec<String>) -> CmdResult<Undo> {
     with_repo(repo, move |r| r.discard(&paths)).await
 }
 
+/// `fingerprint` is that of the diff the lines were picked in; see
+/// `FileDiff::fingerprint`.
 #[tauri::command]
 async fn stage_lines(
     repo: String,
     path: String,
     picked: Vec<LineRef>,
     untracked: bool,
+    fingerprint: Option<String>,
 ) -> CmdResult<()> {
-    with_repo(repo, move |r| r.stage_lines(&path, &picked, untracked)).await
+    with_repo(repo, move |r| {
+        r.stage_lines(&path, &picked, untracked, fingerprint.as_deref())
+    })
+    .await
 }
 
 #[tauri::command]
-async fn unstage_lines(repo: String, path: String, picked: Vec<LineRef>) -> CmdResult<()> {
-    with_repo(repo, move |r| r.unstage_lines(&path, &picked)).await
+async fn unstage_lines(
+    repo: String,
+    path: String,
+    picked: Vec<LineRef>,
+    fingerprint: Option<String>,
+) -> CmdResult<()> {
+    with_repo(repo, move |r| {
+        r.unstage_lines(&path, &picked, fingerprint.as_deref())
+    })
+    .await
 }
 
 #[tauri::command]
-async fn discard_lines(repo: String, path: String, picked: Vec<LineRef>) -> CmdResult<Undo> {
-    with_repo(repo, move |r| r.discard_lines(&path, &picked)).await
+async fn discard_lines(
+    repo: String,
+    path: String,
+    picked: Vec<LineRef>,
+    fingerprint: Option<String>,
+) -> CmdResult<Undo> {
+    with_repo(repo, move |r| {
+        r.discard_lines(&path, &picked, fingerprint.as_deref())
+    })
+    .await
 }
 
 #[tauri::command]
