@@ -33,9 +33,22 @@
 - **Lineage:** branches shown as a tree under the branch they came from, with how sure Heritree is, ahead/behind
   counts, and a marker on the commit where each branch started.
 - **Safety:** Undo (Ctrl+Z) for commits, discards, resets, merges, branch and tag changes; a backup before every
-  hard reset; a Git log panel listing every command Heritree ran.
+  hard reset; a Git log panel listing every command Heritree ran. Undo refuses, and changes nothing, when the
+  repository has moved on since (a commit from a terminal, another branch checked out, a file edited again), so it
+  never throws away work done after the step it would undo.
 - **Keyboard:** Ctrl+K command palette, Ctrl+Enter commit, Ctrl+Shift+P push, Ctrl+Shift+L pull, Ctrl+B new
   branch, Ctrl+F search, J/K to move through commits.
+
+## Install
+
+Download the latest alpha from the [Releases page](https://github.com/Niiikoc/Heritree/releases). This first alpha
+has a Windows installer only; on Linux and macOS, [build from source](#building-from-source) for now.
+
+You also need [Git](https://git-scm.com) **2.30 or newer** on your `PATH`; Heritree runs your own `git` for every
+change it makes. Check with `git --version`.
+
+The installers are not code-signed yet, so Windows SmartScreen warns that the app is from an unknown publisher.
+Choose **More info → Run anyway** to install it.
 
 ## Why another Git client?
 
@@ -71,7 +84,7 @@ You need:
 
 - [Rust](https://rustup.rs) (stable)
 - [Node.js](https://nodejs.org) 20 or newer
-- `git` on your `PATH`
+- `git` 2.30 or newer on your `PATH`
 - The [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your OS
   (WebView2 on Windows, which Windows 10 and 11 already have; `libwebkit2gtk-4.1-dev` and friends on Linux)
 
