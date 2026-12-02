@@ -263,10 +263,7 @@ impl Repository {
             .filter(|b| !(b == &branch && target_remote == remote))
             .filter(|b| !open.iter().any(|p| &p.base == b))
             .collect();
-        let parent = self
-            .lineage()
-            .ok()
-            .and_then(|all| all.into_iter().find(|l| l.name == branch)?.parent);
+        let parent = self.lineage_parent(&branch);
         let base = parent
             .filter(|p| bases.contains(p))
             .or_else(|| {

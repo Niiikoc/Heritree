@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { openFile } from "../open";
 import type { RepoApi } from "../api";
 import type { BlameLine, CommitInfo, DiffLine, FileDiff, FileVersion, Hunk, LineRef } from "../types";
 import { ImageDiff, imageMime } from "./ImageDiff";
@@ -115,9 +116,10 @@ export function DiffView({ api, workdir, target, version, run, ask, onClose, onS
     hunk.lines.flatMap((l, line) => (changed(l) ? [{ hunk: h, line }] : []));
 
   const path = target.path;
+  const fingerprint = diff?.fingerprint ?? "";
   const stageRefs = (refs: LineRef[]) =>
-    run("Staging lines", () => api.stageLines(path, refs, !!working?.untracked));
-  const unstageRefs = (refs: LineRef[]) => run("Unstaging lines", () => api.unstageLines(path, refs));
+    run("Staging lines", () => api.stageLines(path, refs, !!working?.untracked, fingerprint));
+  const unstageRefs = (refs: LineRef[]) => run("Unstaging lines", () => api.unstageLines(path, refs, fingerprint));
   const discardRefs = async (refs: LineRef[]) => {
     const ok = await ask({
       title: "Discard these changes?",
@@ -127,7 +129,7 @@ export function DiffView({ api, workdir, target, version, run, ask, onClose, onS
     });
     if (!ok) return;
     if (working?.untracked) await run("Discarding", () => api.discard([path]));
-    else await run("Discarding lines", () => api.discardLines(path, refs));
+    else await run("Discarding lines", () => api.discardLines(path, refs, fingerprint));
   };
 
   const actionsFor = (refs: LineRef[], label: string) => {
@@ -159,7 +161,7 @@ export function DiffView({ api, workdir, target, version, run, ask, onClose, onS
       )}
       {workdir && (
         <>
-          <button onClick={() => openPath(`${workdir}/${path}`).catch(() => {})} title="Open in the default app">
+          <button onClick={() => openFile(`${workdir}/${path}`, ask)} title="Open in the default app">
             Open
           </button>
           <button onClick={() => revealItemInDir(`${workdir}/${path}`).catch(() => {})}>Show in folder</button>

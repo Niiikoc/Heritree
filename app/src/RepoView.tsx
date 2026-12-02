@@ -102,8 +102,18 @@ export function RepoView({ path, active, appCommands, onSwitchRepo }: Props) {
 
   // ---- Loading -------------------------------------------------------------
 
+  // Refreshes overlap (an action finishing, the file watcher, window focus).
+  // Only the newest one may show its result, or an older, slower one could
+  // put stale state back on screen.
+  const refreshSeq = useRef(0);
+  const lineageSeq = useRef(0);
+  // Lineage depends only on the branches; skip it when they have not moved
+  // (a file saved in the editor), since it is the slowest thing to load.
+  const lineageKey = useRef<string | null>(null);
+
   const refresh = useCallback(
     async (withLineage = true) => {
+      const seq = ++refreshSeq.current;
       try {
         const [info, refs, rows, status, stashes] = await Promise.all([
           api.info(),
@@ -112,12 +122,27 @@ export function RepoView({ path, active, appCommands, onSwitchRepo }: Props) {
           api.status().catch(() => [] as FileStatus[]), // bare repositories
           api.stashes().catch(() => [] as StashEntry[]),
         ]);
+        if (seq !== refreshSeq.current) return null;
         setData({ info, refs, rows, status, stashes });
         setVersion((v) => v + 1);
-        if (withLineage) api.lineage().then(setLineage, () => setLineage([]));
+        const key = refs
+          .filter((r) => r.kind === "localBranch")
+          .map((r) => `${r.name} ${r.target}`)
+          .join("\n");
+        if (withLineage && key !== lineageKey.current) {
+          const lseq = ++lineageSeq.current;
+          api.lineage().then(
+            (l) => {
+              if (lseq !== lineageSeq.current) return;
+              lineageKey.current = key;
+              setLineage(l);
+            },
+            () => lseq === lineageSeq.current && setLineage([]),
+          );
+        }
         return { info, rows, status };
       } catch (e) {
-        setError(String(e));
+        if (seq === refreshSeq.current) setError(String(e));
         return null;
       }
     },
@@ -184,8 +209,14 @@ export function RepoView({ path, active, appCommands, onSwitchRepo }: Props) {
 
   // ---- Plumbing for actions --------------------------------------------------
 
+  // One action at a time. Keyboard shortcuts and menus are not disabled while
+  // busy the way toolbar buttons are, and running an action twice is not
+  // harmless: a second Ctrl+Z would run the same undo again.
+  const running = useRef(false);
   const run = useCallback(
-    async (label: string, action: () => Promise<Undo | void>) => {
+    async (label: string, action: () => Promise<Undo | void>): Promise<boolean | null> => {
+      if (running.current) return null;
+      running.current = true;
       setBusy(label);
       setError(null);
       lastError.current = null;
@@ -200,6 +231,7 @@ export function RepoView({ path, active, appCommands, onSwitchRepo }: Props) {
       } finally {
         await refresh();
         setBusy(null);
+        running.current = false;
       }
     },
     [refresh],
@@ -229,8 +261,8 @@ export function RepoView({ path, active, appCommands, onSwitchRepo }: Props) {
       const ok = await ask({
         title: `Force push ${currentLabel}?`,
         message:
-          "This replaces the remote branch with yours. It uses --force-with-lease, so it stops if someone else pushed in the meantime.",
-        command: "git push --force-with-lease",
+          "This replaces the remote branch with yours. It stops if someone else pushed commits you have not pulled, even after a fetch.",
+        command: "git push --force-with-lease --force-if-includes",
         confirm: "Force push",
         danger: true,
       });
@@ -238,7 +270,7 @@ export function RepoView({ path, active, appCommands, onSwitchRepo }: Props) {
     }
     const ok = await run(force ? "Force pushing" : "Pushing", () => api.push(force));
     if (ok) loadPulls(true);
-    if (!ok && !force && /rejected|non-fast-forward|fetch first/i.test(lastError.current ?? "")) {
+    if (ok === false && !force && /rejected|non-fast-forward|fetch first/i.test(lastError.current ?? "")) {
       const choice = await ask({
         title: "The remote has commits you don't have",
         message: "Pull first to combine them with yours, or force push to replace them (with lease).",
@@ -387,7 +419,7 @@ export function RepoView({ path, active, appCommands, onSwitchRepo }: Props) {
     });
     if (!ok) return;
     const deleted = await run(`Deleting ${name}`, () => api.deleteBranch(name, false));
-    if (!deleted && /not fully merged/i.test(lastError.current ?? "")) {
+    if (deleted === false && /not fully merged/i.test(lastError.current ?? "")) {
       const force = await ask({
         title: `${name} has unmerged commits`,
         message: "No other branch contains some of its commits. Delete it anyway? Undo can still bring it back.",
@@ -558,7 +590,18 @@ export function RepoView({ path, active, appCommands, onSwitchRepo }: Props) {
   const undo = async () => {
     const last = undos.at(-1);
     if (!last) return;
-    if (await run(`Undoing: ${last.label}`, () => api.undo(last.action))) setUndos((u) => u.slice(0, -1));
+    const ok = await run(`Undoing: ${last.label}`, () => api.undo(last.action));
+    if (ok) setUndos((u) => u.slice(0, -1));
+    // Refused (the repository changed since) or failed: let the user drop the
+    // step, or it blocks every older one beneath it.
+    if (ok === false) {
+      const forget = await ask({
+        title: `Undo "${last.label}" did not run`,
+        message: `${lastError.current ?? ""}\n\nKeep it to try again later, or forget it to reach older steps.`,
+        confirm: "Forget this step",
+      });
+      if (forget) setUndos((u) => (u.at(-1) === last ? u.slice(0, -1) : u));
+    }
   };
 
   const onDrop = (payload: DragPayload, x: number, y: number) => {
@@ -579,7 +622,7 @@ export function RepoView({ path, active, appCommands, onSwitchRepo }: Props) {
 
   const shortcuts = useRef<(e: KeyboardEvent) => void>(() => {});
   shortcuts.current = (e: KeyboardEvent) => {
-    if (!active || dialog || paletteOpen || document.querySelector(".modal-backdrop")) return;
+    if (!active || busy || dialog || paletteOpen || document.querySelector(".modal-backdrop")) return;
     const mod = e.ctrlKey || e.metaKey;
     if (!mod) return;
     const k = e.key.toLowerCase();
@@ -639,7 +682,15 @@ export function RepoView({ path, active, appCommands, onSwitchRepo }: Props) {
       { id: "log", label: showLog ? "Hide Git log" : "Show Git log", keywords: "commands history", run: () => toggleLog() },
       { id: "tree", label: "Show branches as lineage tree", run: () => changeView("tree") },
       { id: "folders", label: "Show branches as folders", run: () => changeView("folders") },
-      { id: "refresh", label: "Refresh", keywords: "reload", run: () => refresh() },
+      {
+        id: "refresh",
+        label: "Refresh",
+        keywords: "reload",
+        run: () => {
+          lineageKey.current = null;
+          refresh();
+        },
+      },
     ];
     for (const r of data.refs) {
       if (r.kind === "tag") {
